@@ -11,16 +11,17 @@
 import Cocoa
 import WebKit
 
-class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
+class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
 
     private var loginWindow: NSWindow?
     private var loginWebView: WKWebView?
-    private var onComplete: (() -> Void)?
+    private var onComplete: ((Bool) -> Void)?
 
     /// Opens a dedicated login window pointing to Facebook login.
     /// After successful authentication (detected by navigating to /messages),
-    /// the window closes and `completion` is called so the main WebView can reload.
-    func startLogin(completion: @escaping () -> Void) {
+    /// the window closes and `completion(true)` is called so the main WebView can
+    /// reload. If the user closes the window first, `completion(false)` is called.
+    func startLogin(completion: @escaping (Bool) -> Void) {
         onComplete = completion
 
         let configuration = WKWebViewConfiguration()
@@ -45,6 +46,7 @@ class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
             defer: false
         )
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.title = "Login to Facebook"
         window.contentView = webView
         window.center()
@@ -72,9 +74,9 @@ class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
 
         // Allow all Facebook/Messenger URLs during login
-        if host.contains("facebook.com") || host.contains("messenger.com") ||
-           host.contains("fbcdn.net") || host.contains("fbsbx.com") ||
-           host.contains("accountkit.com") {
+        if isHost(host, in: "facebook.com") || isHost(host, in: "messenger.com") ||
+           isHost(host, in: "fbcdn.net") || isHost(host, in: "fbsbx.com") ||
+           isHost(host, in: "accountkit.com") {
             decisionHandler(.allow)
             return
         }
@@ -99,17 +101,17 @@ class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
         // Skip auth pages - login is still in progress
         let authPaths = ["/login", "/checkpoint", "/two_step_verification", "/recover",
                          "/cookie/consent", "/dialog", "/v2/dialog", "/auth"]
-        if host.contains("facebook.com") && authPaths.contains(where: { path.hasPrefix($0) }) {
+        if isHost(host, in: "facebook.com") && authPaths.contains(where: { path.hasPrefix($0) }) {
             return
         }
 
         // After login, Facebook redirects to / or /messages or messenger.com
         // Check cookies to confirm the user is actually authenticated
-        if host.contains("facebook.com") || host.contains("messenger.com") {
+        if isHost(host, in: "facebook.com") || isHost(host, in: "messenger.com") {
             checkAuthCookies { [weak self] isAuthenticated in
                 guard isAuthenticated else { return }
                 print("[SafariLogin] Login successful (authenticated cookie found), closing login window")
-                self?.completeLogin()
+                self?.completeLogin(success: true)
             }
         }
     }
@@ -118,7 +120,7 @@ class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
             // Facebook sets c_user cookie when authenticated
             let hasAuthCookie = cookies.contains { cookie in
-                cookie.domain.contains("facebook.com") && cookie.name == "c_user"
+                isHost(cookie.domain, in: "facebook.com") && cookie.name == "c_user"
             }
             DispatchQueue.main.async {
                 completion(hasAuthCookie)
@@ -126,13 +128,19 @@ class SafariLoginController: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
-    private func completeLogin() {
+    /// The user closed the login window without finishing
+    func windowWillClose(_ notification: Notification) {
+        completeLogin(success: false)
+    }
+
+    private func completeLogin(success: Bool) {
         guard let completion = onComplete else { return }
         onComplete = nil
+        loginWindow?.delegate = nil
         loginWindow?.close()
         loginWindow = nil
         loginWebView = nil
-        completion()
+        completion(success)
     }
 
     // MARK: - WKUIDelegate

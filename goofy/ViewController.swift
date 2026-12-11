@@ -63,11 +63,26 @@ class ViewController: NSViewController {
     // Where each in-progress download is being saved
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
 
+    // Loading screen and error banner
+    private var loadingView: MessengerLoadingView!
+    private var errorBanner: NSStackView!
+    private var errorLabel: NSTextField!
+    private var loadingTimeout: DispatchWorkItem?
+    private var loginCancelled = false
+
+    // Automatic recovery when Messenger fails to load or its web process
+    // crashes: retry after 1, 2 and 4 seconds, then ask the user.
+    private let maxRecoveryAttempts = 3
+    private var recoveryAttempts = 0
+    private var recoveryWork: DispatchWorkItem?
+
     // MARK: - Lifecycle
 
     override func viewDidLoad() {
         super.viewDidLoad()
         setupWebView()
+        setupLoadingView()
+        setupErrorBanner()
         setupNotifications()
         loadMessenger()
     }
@@ -106,7 +121,8 @@ class ViewController: NSViewController {
         let userContentController = WKUserContentController()
 
         // Use .defaultClient world to isolate our code from the page's JS
-        userContentController.add(self, contentWorld: .defaultClient, name: messageHandlerName)
+        userContentController.add(
+            WeakScriptMessageHandler(self), contentWorld: .defaultClient, name: messageHandlerName)
 
         // Inject style.css at document start (before page renders)
         if let cssURL = Bundle.main.url(forResource: "style", withExtension: "css"),
@@ -168,6 +184,7 @@ class ViewController: NSViewController {
         webView.downloadDelegate = self
 
         webView.allowsBackForwardNavigationGestures = true
+        webView.underPageBackgroundColor = .windowBackgroundColor
 
         // Set custom user agent to appear as Safari
         let osVersion = ProcessInfo.processInfo.operatingSystemVersion
@@ -221,6 +238,92 @@ class ViewController: NSViewController {
             }
             return NSColor(red: 245 / 255, green: 245 / 255, blue: 245 / 255, alpha: 1.0)
         }
+    }
+
+    // MARK: - Loading Screen, Errors and Recovery
+
+    private func setupLoadingView() {
+        loadingView = MessengerLoadingView(frame: .zero)
+        loadingView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(loadingView)
+        NSLayoutConstraint.activate([
+            loadingView.topAnchor.constraint(equalTo: view.topAnchor),
+            loadingView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            loadingView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            loadingView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+    }
+
+    private func showLoading() {
+        loadingView.isHidden = false
+        // Never leave the spinner up for good: if Facebook changed its page so
+        // Goofy can't tell when it's ready, show the page anyway.
+        loadingTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in self?.hideLoading() }
+        loadingTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: timeout)
+    }
+
+    private func hideLoading() {
+        loadingTimeout?.cancel()
+        loadingTimeout = nil
+        loadingView.isHidden = true
+    }
+
+    private func setupErrorBanner() {
+        errorLabel = NSTextField(wrappingLabelWithString: "")
+        let retryButton = NSButton(title: "Retry", target: self, action: #selector(retryLoading))
+        errorBanner = NSStackView(views: [errorLabel, retryButton])
+        errorBanner.orientation = .horizontal
+        errorBanner.spacing = 12
+        errorBanner.edgeInsets = NSEdgeInsets(top: 12, left: 16, bottom: 12, right: 16)
+        errorBanner.wantsLayer = true
+        errorBanner.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        errorBanner.layer?.cornerRadius = 10
+        errorBanner.translatesAutoresizingMaskIntoConstraints = false
+        errorBanner.isHidden = true
+        view.addSubview(errorBanner)
+        NSLayoutConstraint.activate([
+            errorBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 16),
+            errorBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -16),
+            errorBanner.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -16),
+        ])
+    }
+
+    private func showLoadError(_ message: String?) {
+        errorLabel.stringValue = message ?? ""
+        errorBanner.isHidden = message == nil
+    }
+
+    @objc private func retryLoading() {
+        recoveryWork?.cancel()
+        recoveryWork = nil
+        recoveryAttempts = 0
+        showLoadError(nil)
+        if loginCancelled {
+            loginWithSafari(nil)
+        } else {
+            loadMessenger()
+        }
+    }
+
+    private func recover(reason: String) {
+        guard safariLoginController == nil, recoveryWork == nil else { return }
+        guard recoveryAttempts < maxRecoveryAttempts else {
+            hideLoading()
+            showLoadError("\(reason) Click Retry to try again.")
+            return
+        }
+        let delay = pow(2, Double(recoveryAttempts))
+        recoveryAttempts += 1
+        print("\(reason) Retrying in \(Int(delay))s")
+        showLoadError("Reconnecting to Messenger…")
+        let work = DispatchWorkItem { [weak self] in
+            self?.recoveryWork = nil
+            self?.loadMessenger()
+        }
+        recoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     private func loadMessenger() {
@@ -316,6 +419,8 @@ class ViewController: NSViewController {
         // Reload when connection is restored after being disconnected
         if !wasNetworkConnected && isConnected {
             print("Network connection restored - reloading")
+            recoveryAttempts = 0
+            showLoadError(nil)
             performReload()
         }
 
@@ -411,13 +516,28 @@ class ViewController: NSViewController {
     // MARK: - Login with Safari Action
 
     @IBAction func loginWithSafari(_ sender: Any?) {
+        guard safariLoginController == nil else { return }
+        recoveryWork?.cancel()
+        recoveryWork = nil
         view.window?.orderOut(nil)
         let controller = SafariLoginController()
         safariLoginController = controller
-        controller.startLogin { [weak self] in
-            self?.safariLoginController = nil
-            self?.loadMessenger()
-            self?.view.window?.makeKeyAndOrderFront(nil)
+        controller.startLogin { [weak self] success in
+            guard let self else { return }
+            self.safariLoginController = nil
+            if success {
+                self.loginCancelled = false
+                self.isAuthenticated = true
+                self.showLoadError(nil)
+                self.loadMessenger()
+            } else {
+                // Closing the login window used to leave Goofy with no
+                // window at all; bring it back with a way to try again.
+                self.loginCancelled = true
+                self.hideLoading()
+                self.showLoadError("Sign-in was cancelled. Click Retry to sign in.")
+            }
+            self.view.window?.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -425,6 +545,8 @@ class ViewController: NSViewController {
 
     @IBAction func logOut(_ sender: Any?) {
         isAuthenticated = false
+        updateBadge(count: 0)
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         let dataStore = WKWebsiteDataStore.default()
         let dataTypes = WKWebsiteDataStore.allWebsiteDataTypes()
 
@@ -528,8 +650,11 @@ class ViewController: NSViewController {
     // MARK: - Navigate to Thread
 
     func navigateToThread(threadKey: String) {
-        let escapedKey = threadKey.replacingOccurrences(of: "\"", with: "\\\"")
-        let script = "window.__GOOFY.navigateToThread(\"\(escapedKey)\");"
+        // JSON-encode so any quote or backslash in the key stays inside the string
+        guard let data = try? JSONEncoder().encode(threadKey),
+            let encodedKey = String(data: data, encoding: .utf8)
+        else { return }
+        let script = "window.__GOOFY.navigateToThread(\(encodedKey));"
         webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { result in
             if case .failure(let error) = result {
                 print("Failed to navigate to thread: \(error)")
@@ -538,6 +663,7 @@ class ViewController: NSViewController {
 
         // Bring window to front
         NSApp.activate(ignoringOtherApps: true)
+        if view.window?.isMiniaturized == true { view.window?.deminiaturize(nil) }
         view.window?.makeKeyAndOrderFront(nil)
     }
 }
@@ -548,7 +674,11 @@ extension ViewController: WKScriptMessageHandler {
     func userContentController(
         _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
     ) {
+        // Only accept messages from Messenger's own page, not from an
+        // embedded frame or any other site
         guard message.name == messageHandlerName,
+            message.frameInfo.isMainFrame,
+            isHost(message.frameInfo.securityOrigin.host, in: "facebook.com"),
             let body = message.body as? [String: Any],
             let type = body["type"] as? String
         else {
@@ -556,6 +686,19 @@ extension ViewController: WKScriptMessageHandler {
         }
 
         switch type {
+        case "ready":
+            recoveryAttempts = 0
+            showLoadError(nil)
+            hideLoading()
+
+        case "read":
+            // Chats read on any device: clear their banners from Notification Center
+            if let keys = body["threadKeys"] as? [String] {
+                let identifiers = keys.map { $0.replacingOccurrences(of: "/", with: "_") }
+                UNUserNotificationCenter.current()
+                    .removeDeliveredNotifications(withIdentifiers: identifiers)
+            }
+
         case "badge":
             if let count = body["count"] as? Int {
                 updateBadge(count: count)
@@ -599,22 +742,41 @@ extension ViewController: WKNavigationDelegate {
             return
         }
 
-        // Allow facebook.com/messages and Facebook internal domains in the main webview
         let host = url.host
-        if isHost(host, in: "facebook.com") && url.path.hasPrefix("/messages") ||
-           isHost(host, in: "fbsbx.com") || isHost(host, in: "fbcdn.net") {
+        let isFacebook = isHost(host, in: "facebook.com")
+
+        // Messenger itself, and Facebook's own embedded frames
+        if isFacebook
+            && (url.path.hasPrefix("/messages") || navigationAction.targetFrame?.isMainFrame == false)
+        {
             decisionHandler(.allow)
             return
         }
 
-        // Before login, silently cancel all other navigations (login redirects)
-        if !isAuthenticated {
+        // Facebook sent us to a login or checkpoint page: sign in through the
+        // login window instead of getting stuck on a blank page
+        let authPaths = ["/login", "/checkpoint", "/two_step_verification", "/recover", "/auth"]
+        if isFacebook
+            && (!isAuthenticated || authPaths.contains { url.path.lowercased().hasPrefix($0) })
+        {
             decisionHandler(.cancel)
+            if safariLoginController == nil {
+                DispatchQueue.main.async { [weak self] in self?.loginWithSafari(nil) }
+            }
             return
         }
 
-        // After login, open non-messages URLs externally
-        if let scheme = url.scheme, ["http", "https"].contains(scheme) {
+        // Facebook's media and attachment servers
+        if isHost(host, in: "fbsbx.com") || isHost(host, in: "fbcdn.net") {
+            decisionHandler(.allow)
+            return
+        }
+
+        // Anything else opens in your browser, but only when you clicked a
+        // link, so background redirects can't open random tabs
+        if navigationAction.navigationType == .linkActivated,
+            let scheme = url.scheme, ["http", "https"].contains(scheme)
+        {
             NSWorkspace.shared.open(url)
         }
         decisionHandler(.cancel)
@@ -669,8 +831,21 @@ extension ViewController: WKNavigationDelegate {
         }
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let url = webView.url, isHost(url.host, in: "facebook.com"),
+            url.path.hasPrefix("/messages")
+        {
+            showLoading()
+        } else {
+            hideLoading()
+        }
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         print("Navigation failed: \(error.localizedDescription)")
+        if shouldRecover(from: error) {
+            recover(reason: "Messenger could not load.")
+        }
     }
 
     func webView(
@@ -678,6 +853,25 @@ extension ViewController: WKNavigationDelegate {
         withError error: Error
     ) {
         print("Provisional navigation failed: \(error.localizedDescription)")
+        if shouldRecover(from: error) {
+            recover(reason: "Messenger could not load. Check your connection.")
+        }
+    }
+
+    // The page's web process crashed or was killed by macOS: the window would
+    // otherwise stay blank until Goofy was relaunched.
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        print("Web content process terminated")
+        recover(reason: "Messenger stopped unexpectedly.")
+    }
+
+    /// Cancelled loads and loads turned into downloads also report as
+    /// failures; only real errors should trigger a retry.
+    private func shouldRecover(from error: Error) -> Bool {
+        let error = error as NSError
+        if error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled { return false }
+        if error.domain == "WebKitErrorDomain" && error.code == 102 { return false }  // interrupted by policy change
+        return true
     }
 }
 

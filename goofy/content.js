@@ -36,11 +36,16 @@ window.__GOOFY = {
     screenReaderOnly: "x1i1rx1s",
   },
 
-  // How long to wait for the thread list to settle before re-scanning it.
-  SCAN_DEBOUNCE_MS: 250,
+  // How long to collect a burst of chat-list changes into one scan.
+  SCAN_DELAY_MS: 100,
+
+  // Set to true to send diagnostics to the app's log. Off by default: every
+  // log crosses into Swift, and the badge path logs on each scan.
+  DEBUG: false,
 
   threadSnapshots: null,
   lastBadgeCount: null,
+  pageReady: false,
 
   postToNative: function (message) {
     if (
@@ -74,6 +79,7 @@ window.__GOOFY = {
   },
 
   log: function (message) {
+    if (!this.DEBUG) return;
     const timestamp = new Date().toISOString();
     const logEntry = `[${timestamp}] ${message}`;
     console.log(`[Goofy] ${logEntry}`);
@@ -92,22 +98,27 @@ window.__GOOFY = {
     const {
       subtree = true,
       childList = true,
-      characterData = false,
+      characterData = true,
+      // Unread dots and tab selection change through attributes, not only
+      // added or removed elements, so watch those too.
+      attributeFilter = ["class", "aria-selected", "aria-label"],
+      findInterval = 300,
       retryInterval = 3000,
-      debounceMs = this.SCAN_DEBOUNCE_MS,
+      delayMs = this.SCAN_DELAY_MS,
       onSetup = null,
       onRemove = null,
     } = options;
 
     let contentObserver = null;
     let removalCheck = null;
-    let debounceTimer = null;
+    let scanTimer = null;
 
     const setup = () => {
       const element = document.querySelector(selector);
       if (!element) {
-        this.log(`observe(${selector}): not found, retrying`);
-        setTimeout(setup, retryInterval);
+        // Poll quickly so the badge and notifications start as soon as
+        // Messenger renders the chat list, not up to seconds later.
+        setTimeout(setup, findInterval);
         return;
       }
 
@@ -115,18 +126,31 @@ window.__GOOFY = {
       if (onSetup) onSetup(element);
 
       contentObserver?.disconnect();
+      // Collect a burst of changes (typing indicators, presence, timestamps)
+      // into one scan. The scan runs a fixed delay after the first change, so
+      // a page that never stops changing can't postpone it forever.
       contentObserver = new MutationObserver(() => {
-        clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => callback(element), debounceMs);
+        if (scanTimer) return;
+        scanTimer = setTimeout(() => {
+          scanTimer = null;
+          callback(element);
+        }, delayMs);
       });
-      contentObserver.observe(element, { subtree, childList, characterData });
+      contentObserver.observe(element, {
+        subtree,
+        childList,
+        characterData,
+        attributes: true,
+        attributeFilter,
+      });
 
       clearInterval(removalCheck);
       removalCheck = setInterval(() => {
         if (element.isConnected) return;
         this.log(`observe(${selector}): removed, re-attaching`);
         clearInterval(removalCheck);
-        clearTimeout(debounceTimer);
+        clearTimeout(scanTimer);
+        scanTimer = null;
         contentObserver?.disconnect();
         if (onRemove) onRemove();
         setup();
@@ -186,11 +210,16 @@ window.__GOOFY = {
       firstRun = true;
     }
 
+    const readThreadKeys = [];
     threads.forEach((thread) => {
       const prev = this.threadSnapshots.get(thread.threadKey);
       this.threadSnapshots.set(thread.threadKey, thread);
 
-      if (!thread.isUnread) return;
+      if (!thread.isUnread) {
+        // Read since the last scan: clear its banner from Notification Center
+        if (prev && prev.isUnread) readThreadKeys.push(thread.threadKey);
+        return;
+      }
       if (thread.isMuted) return;
 
       let shouldNotify = false;
@@ -218,6 +247,10 @@ window.__GOOFY = {
         });
       }
     });
+
+    if (readThreadKeys.length) {
+      this.postToNative({ type: "read", threadKeys: readThreadKeys });
+    }
   },
 
   // --- Actions called from Swift ---
@@ -225,6 +258,10 @@ window.__GOOFY = {
   // Called when the app comes to the foreground: recount unread threads so the
   // badge can't stay stale after messages were read (issue #528).
   refresh: function () {
+    if (!this.pageReady && this.isReady()) {
+      this.pageReady = true;
+      this.postToNative({ type: "ready" });
+    }
     this.lastBadgeCount = null;
     this.updateBadgeCount();
   },
@@ -347,7 +384,14 @@ window.__GOOFY = {
   },
 
   navigateToThread: function (threadKey) {
-    const link = document.querySelector(`a[href="${threadKey}"]`);
+    // Only ever go to a Messenger chat on this site
+    const url = new URL(threadKey, window.location.href);
+    if (url.origin !== window.location.origin || !url.pathname.startsWith("/messages/")) {
+      return;
+    }
+    const link = Array.from(document.querySelectorAll("a[href]")).find(
+      (a) => a.getAttribute("href") === threadKey,
+    );
     if (link) {
       link.click();
     } else {
@@ -374,6 +418,12 @@ window.__GOOFY = {
     }
   },
 
+  // True once Messenger's chat list is on screen; tells the app to hide its
+  // loading screen.
+  isReady: function () {
+    return !!document.querySelector(this.SELECTORS.threadList);
+  },
+
   // --- Init ---
 
   init: function () {
@@ -384,6 +434,13 @@ window.__GOOFY = {
       this.updateBadgeCount();
     }, {
       onSetup: () => {
+        if (!this.pageReady) {
+          this.pageReady = true;
+          this.postToNative({ type: "ready" });
+        }
+        // Record the chats as they are now, so the first change is compared
+        // against them (no notifications are sent for this first look)
+        this.checkForNewMessages();
         this.lastBadgeCount = null;
         this.updateBadgeCount();
       },
@@ -391,6 +448,19 @@ window.__GOOFY = {
     });
 
     this.trackContextMenu();
+
+    // Recount when the window comes back into view, and after the page is
+    // restored from the back/forward cache.
+    window.addEventListener("focus", () => this.refresh());
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") this.refresh();
+    });
+    window.addEventListener("pageshow", (event) => {
+      if (!event.persisted) return;
+      this.pageReady = false;
+      this.threadSnapshots = null;
+      this.refresh();
+    });
 
     // Cheap (a few hit tests), and only while the window is visible.
     setInterval(() => {
