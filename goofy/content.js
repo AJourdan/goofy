@@ -229,6 +229,110 @@ window.__GOOFY = {
     this.updateBadgeCount();
   },
 
+  // Called from Swift every few seconds. The call itself keeps WebKit from
+  // suspending the page while the window is hidden; re-scanning also
+  // recovers notifications and the badge if the observer missed a change.
+  keepAlive: function () {
+    this.checkForNewMessages();
+    this.updateBadgeCount();
+  },
+
+  // --- Right-click downloads ---
+  //
+  // WebKit's "Download Image" menu item doesn't say which image was clicked,
+  // so remember what was under the pointer when the menu opened.
+
+  lastContextMenu: null,
+
+  trackContextMenu: function () {
+    document.addEventListener(
+      "contextmenu",
+      (event) => {
+        // Facebook often lays a transparent layer over photos and videos,
+        // so look at everything under the pointer, not just the top element.
+        const stack = document.elementsFromPoint(event.clientX, event.clientY);
+        const find = (selector) => {
+          for (const el of stack) {
+            const match = el.closest(selector);
+            if (match) return match;
+          }
+          return null;
+        };
+        const img = find("img");
+        const media = find("video, audio");
+        const link = find("a[href]");
+        this.lastContextMenu = {
+          image: img ? img.currentSrc || img.src : null,
+          media: media ? media.currentSrc || media.src : null,
+          link: link ? link.href : null,
+        };
+      },
+      true,
+    );
+  },
+
+  contextMenuURL: function (kind) {
+    const target = this.lastContextMenu;
+    if (!target) return null;
+    return target[kind] || target.image || target.media || target.link || null;
+  },
+
+  // Saves a blob: or data: URL that only the page can read.
+  saveURL: function (url) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  },
+
+  // --- Keep page controls out from under the window buttons ---
+  //
+  // The red/yellow/green window buttons sit on top of the page's top-left
+  // corner. Messenger's normal layout leaves that corner empty, but some
+  // screens (such as Marketplace chats) put a back arrow there, where it
+  // can't be seen or clicked. Nudge any such control to the right.
+
+  TRAFFIC_LIGHTS: { width: 80, height: 52 }, // in window points
+  zoom: 1,
+
+  setZoom: function (zoom) {
+    this.zoom = zoom > 0 ? zoom : 1;
+    this.avoidTrafficLights();
+  },
+
+  avoidTrafficLights: function () {
+    const w = this.TRAFFIC_LIGHTS.width / this.zoom;
+    const h = this.TRAFFIC_LIGHTS.height / this.zoom;
+    const points = [
+      [w * 0.25, h * 0.5],
+      [w * 0.5, h * 0.5],
+      [w * 0.8, h * 0.5],
+      [w * 0.5, h * 0.3],
+      [w * 0.5, h * 0.75],
+    ];
+    for (const [x, y] of points) {
+      const target = document
+        .elementFromPoint(x, y)
+        ?.closest('a, button, [role="button"], [role="link"]');
+      if (!target || target.dataset.goofyMoved) continue;
+      const rect = target.getBoundingClientRect();
+      // Skip large things like whole chat rows; only small controls.
+      if (rect.width > w * 2 || rect.height > h * 2) continue;
+      if (rect.left >= w) continue;
+      const current = parseFloat(getComputedStyle(target).marginLeft) || 0;
+      target.style.setProperty(
+        "margin-left",
+        `${current + Math.ceil(w - rect.left)}px`,
+        "important",
+      );
+      target.dataset.goofyMoved = "1";
+      this.log("Moved a control out from under the window buttons");
+    }
+  },
+
   // Debug helper: reports how many elements each selector matches. A count of
   // 0 while chats are visible means Facebook changed that class name.
   checkSelectors: function () {
@@ -285,6 +389,13 @@ window.__GOOFY = {
       },
       onRemove: () => { this.threadSnapshots = null; },
     });
+
+    this.trackContextMenu();
+
+    // Cheap (a few hit tests), and only while the window is visible.
+    setInterval(() => {
+      if (document.visibilityState === "visible") this.avoidTrafficLights();
+    }, 1000);
   },
 };
 
