@@ -27,7 +27,15 @@ class ViewController: NSViewController {
             let clamped = min(max(newValue, 0.5), 3.0)
             UserDefaults.standard.set(Double(clamped), forKey: Self.zoomKey)
             webView.pageZoom = clamped
+            syncZoomToPage()
         }
+    }
+
+    /// content.js keeps page controls out from under the traffic light
+    /// buttons; it needs the zoom level to know where they are in page pixels.
+    private func syncZoomToPage() {
+        let script = "window.__GOOFY?.setZoom(\(Double(webView.pageZoom)));"
+        webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
     }
 
     // Periodic reload properties
@@ -39,6 +47,21 @@ class ViewController: NSViewController {
     private var windowConfigured = false
     private var isAuthenticated = false
     private var safariLoginController: SafariLoginController?
+
+    // Keep-alive: WebKit can suspend a hidden window's page entirely, which
+    // stalls Messenger's live connection. A call into the page from a native
+    // timer (which WebKit doesn't throttle) keeps it running and re-scans
+    // the thread list in case the observer missed something.
+    private let keepAliveInterval: TimeInterval = 15
+    private var keepAliveTimer: Timer?
+
+    // Reload when coming back after a long time away, so chat previews that
+    // Facebook stopped updating in the background are fresh again.
+    private let staleAfterInactive: TimeInterval = 30 * 60
+    private var resignedActiveAt: Date?
+
+    // Where each in-progress download is being saved
+    private var downloadDestinations: [ObjectIdentifier: URL] = [:]
 
     // MARK: - Lifecycle
 
@@ -54,12 +77,15 @@ class ViewController: NSViewController {
         if !windowConfigured {
             configureWindow()
             setupPeriodicReload()
+            setupKeepAlive()
+            checkNotificationSettings()
             windowConfigured = true
         }
     }
 
     deinit {
         reloadTimer?.invalidate()
+        keepAliveTimer?.invalidate()
         networkMonitor?.cancel()
         NotificationCenter.default.removeObserver(self)
         webView.configuration.userContentController.removeScriptMessageHandler(
@@ -105,6 +131,20 @@ class ViewController: NSViewController {
             userContentController.addUserScript(cssScript)
         }
 
+        // Inject page.js at document start, in the page's own world, so it can
+        // adjust browser APIs before Facebook's code runs
+        if let pageURL = Bundle.main.url(forResource: "page", withExtension: "js"),
+            let pageContent = try? String(contentsOf: pageURL, encoding: .utf8)
+        {
+            userContentController.addUserScript(
+                WKUserScript(
+                    source: pageContent,
+                    injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true,
+                    in: .page
+                ))
+        }
+
         // Inject content.js at document end
         if let scriptURL = Bundle.main.url(forResource: "content", withExtension: "js"),
             let scriptContent = try? String(contentsOf: scriptURL, encoding: .utf8)
@@ -125,6 +165,7 @@ class ViewController: NSViewController {
         webView.translatesAutoresizingMaskIntoConstraints = false
         webView.navigationDelegate = self
         webView.uiDelegate = self
+        webView.downloadDelegate = self
 
         webView.allowsBackForwardNavigationGestures = true
 
@@ -228,6 +269,21 @@ class ViewController: NSViewController {
         setupNetworkMonitor()
     }
 
+    private func setupKeepAlive() {
+        keepAliveTimer = Timer.scheduledTimer(
+            withTimeInterval: keepAliveInterval,
+            repeats: true
+        ) { [weak self] _ in
+            self?.webView.evaluateJavaScript(
+                "window.__GOOFY?.keepAlive();", in: nil, in: .defaultClient
+            ) { result in
+                if case .failure(let error) = result {
+                    print("Keep-alive failed: \(error)")
+                }
+            }
+        }
+    }
+
     private func setupNetworkMonitor() {
         networkMonitor = NWPathMonitor()
         networkMonitor?.pathUpdateHandler = { [weak self] path in
@@ -273,12 +329,25 @@ class ViewController: NSViewController {
     }
 
     @objc private func applicationDidResignActive(_ notification: Notification) {
+        resignedActiveAt = Date()
         if reloadPending {
             performReload()
         }
     }
 
     @objc private func applicationDidBecomeActive(_ notification: Notification) {
+        // Back after a long time away: Facebook may have stopped updating
+        // chat previews in the background, so start from a fresh page.
+        if let since = resignedActiveAt,
+            Date().timeIntervalSince(since) >= staleAfterInactive
+        {
+            resignedActiveAt = nil
+            print("Inactive for \(Int(Date().timeIntervalSince(since)))s - reloading")
+            performReload()
+            return
+        }
+        resignedActiveAt = nil
+
         webView.evaluateJavaScript("window.__GOOFY?.refresh();", in: nil, in: .defaultClient) {
             result in
             if case .failure(let error) = result {
@@ -387,6 +456,43 @@ class ViewController: NSViewController {
         }
     }
 
+    /// If macOS is set to not show Goofy's banners (permission denied, or the
+    /// alert style set to "None"), messages only show up as the Dock badge and
+    /// it looks like notifications are broken. Explain once and offer a
+    /// shortcut to the right settings page.
+    private static let notificationHintShownKey = "NotificationSettingsHintShown"
+
+    private func checkNotificationSettings() {
+        guard !UserDefaults.standard.bool(forKey: Self.notificationHintShownKey) else { return }
+
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let bannersOff =
+                settings.authorizationStatus == .denied
+                || (settings.authorizationStatus == .authorized && settings.alertStyle == .none)
+            guard bannersOff else { return }
+
+            DispatchQueue.main.async {
+                UserDefaults.standard.set(true, forKey: Self.notificationHintShownKey)
+
+                let alert = NSAlert()
+                alert.messageText = "Message banners are turned off"
+                alert.informativeText =
+                    "Goofy can only show the Dock badge right now. To see a banner when a message arrives, allow notifications for Goofy and set the alert style to Banners or Alerts in System Settings > Notifications."
+                alert.alertStyle = .informational
+                alert.addButton(withTitle: "Open Notification Settings")
+                alert.addButton(withTitle: "Not Now")
+
+                if alert.runModal() == .alertFirstButtonReturn {
+                    let id = Bundle.main.bundleIdentifier ?? ""
+                    let url =
+                        URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(id)")
+                        ?? URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+    }
+
     // MARK: - Badge Updates
 
     private func updateBadge(count: Int) {
@@ -487,8 +593,8 @@ extension ViewController: WKNavigationDelegate {
             return
         }
 
-        // Handle blob URLs as downloads
-        if url.scheme == "blob" {
+        // Handle blob URLs and <a download> links as downloads
+        if url.scheme == "blob" || navigationAction.shouldPerformDownload {
             decisionHandler(.download)
             return
         }
@@ -514,9 +620,35 @@ extension ViewController: WKNavigationDelegate {
         decisionHandler(.cancel)
     }
 
+    // Files the web view can't display, or that the server marks as an
+    // attachment, are saved instead of replacing the Messenger page.
+    func webView(
+        _ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        let disposition =
+            (navigationResponse.response as? HTTPURLResponse)?
+            .value(forHTTPHeaderField: "Content-Disposition")?.lowercased() ?? ""
+        // Facebook's media servers only ever serve files; opening one in the
+        // main frame would replace Messenger with a bare photo or video.
+        let host = navigationResponse.response.url?.host
+        let isMediaFile =
+            navigationResponse.isForMainFrame
+            && (isHost(host, in: "fbcdn.net") || isHost(host, in: "fbsbx.com"))
+
+        if !navigationResponse.canShowMIMEType || disposition.hasPrefix("attachment")
+            || isMediaFile
+        {
+            decisionHandler(.download)
+        } else {
+            decisionHandler(.allow)
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let url = webView.url else { return }
         print("Page finished loading: \(url.absoluteString)")
+        syncZoomToPage()
 
         guard isHost(url.host, in: "facebook.com"),
               safariLoginController == nil else { return }
@@ -742,15 +874,55 @@ extension ViewController: WKUIDelegate {
 // MARK: - WKDownloadDelegate
 
 extension ViewController: WKDownloadDelegate {
+    /// Saves straight to the Downloads folder, like Safari, without asking
+    /// where. An existing file is never overwritten: "photo.jpg" becomes
+    /// "photo 2.jpg" and so on.
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse,
                   suggestedFilename: String, completionHandler: @escaping (URL?) -> Void) {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = suggestedFilename
-        panel.canCreateDirectories = true
-        if panel.runModal() == .OK {
-            completionHandler(panel.url)
-        } else {
+        let fileManager = FileManager.default
+        guard let downloads = fileManager.urls(for: .downloadsDirectory, in: .userDomainMask).first
+        else {
             completionHandler(nil)
+            return
+        }
+
+        var name = (suggestedFilename as NSString).lastPathComponent
+        if name.isEmpty { name = "Download" }
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+
+        var destination = downloads.appendingPathComponent(name)
+        var counter = 2
+        while fileManager.fileExists(atPath: destination.path) {
+            let numbered = ext.isEmpty ? "\(base) \(counter)" : "\(base) \(counter).\(ext)"
+            destination = downloads.appendingPathComponent(numbered)
+            counter += 1
+        }
+
+        downloadDestinations[ObjectIdentifier(download)] = destination
+        completionHandler(destination)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let destination = downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        else { return }
+        print("Downloaded to \(destination.path)")
+        // Bounce the Downloads stack in the Dock, as browsers do
+        DistributedNotificationCenter.default().post(
+            name: Notification.Name("com.apple.DownloadFileFinished"),
+            object: destination.path)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        print("Download failed: \(error.localizedDescription)")
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = "Download Failed"
+            alert.informativeText = error.localizedDescription
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "OK")
+            alert.runModal()
         }
     }
 }
@@ -796,13 +968,21 @@ func isHost(_ host: String?, in domain: String) -> Bool {
 // MARK: - Custom WebView
 
 /// WKWebView subclass that passes through mouse events in the titlebar drag area
-/// so the window can be dragged. The drag area is taller on the left side (55px for
-/// the first 200px) when the window is wide enough (664px+), to cover the inset
-/// traffic light buttons. Otherwise it's a uniform 18px strip.
+/// so the window can be dragged. The drag area is taller on the left side (55px
+/// across the traffic light buttons) when the window is wide enough (664px+).
+/// Otherwise it's a uniform 18px strip. The tall part stops right after the
+/// buttons, so page controls next to them (such as the back arrow in
+/// Marketplace chats, which content.js moves out from under the buttons) can
+/// still be clicked.
 class GoofyWebView: WKWebView {
+    /// Width of the area covered by the traffic light buttons, in points.
+    static let trafficLightsWidth: CGFloat = 80
+
+    weak var downloadDelegate: WKDownloadDelegate?
+
     override func hitTest(_ point: NSPoint) -> NSView? {
         let dragHeight: CGFloat
-        if bounds.width >= 664 && point.x <= 200 {
+        if bounds.width >= 664 && point.x <= Self.trafficLightsWidth {
             dragHeight = 55
         } else {
             dragHeight = 18
@@ -811,5 +991,59 @@ class GoofyWebView: WKWebView {
             return nil
         }
         return super.hitTest(point)
+    }
+
+    // MARK: Context menu downloads
+
+    // WebKit's own "Download Image" / "Download Linked File" / "Download
+    // Video" items do nothing in an app's web view. Point them at our own
+    // handler, which saves the file to the Downloads folder.
+    private static let downloadItems: [String: String] = [
+        "WKMenuItemIdentifierDownloadImage": "image",
+        "WKMenuItemIdentifierDownloadLinkedFile": "link",
+        "WKMenuItemIdentifierDownloadMedia": "media",
+    ]
+
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        for item in menu.items {
+            guard let id = item.identifier?.rawValue, let kind = Self.downloadItems[id] else {
+                continue
+            }
+            item.target = self
+            item.action = #selector(downloadContextItem(_:))
+            item.representedObject = kind
+        }
+    }
+
+    @objc private func downloadContextItem(_ sender: NSMenuItem) {
+        guard let kind = sender.representedObject as? String else { return }
+        let script = "window.__GOOFY?.contextMenuURL(\"\(kind)\") ?? null;"
+        evaluateJavaScript(script, in: nil, in: .defaultClient) { [weak self] result in
+            guard let self, case .success(let value) = result,
+                let string = value as? String, let url = URL(string: string)
+            else {
+                print("Nothing to download for \(kind)")
+                return
+            }
+            self.downloadFile(at: url)
+        }
+    }
+
+    private func downloadFile(at url: URL) {
+        switch url.scheme {
+        case "http", "https":
+            startDownload(using: URLRequest(url: url)) { [weak self] download in
+                download.delegate = self?.downloadDelegate
+            }
+        case "blob", "data":
+            // Only the page can read these; have it save the file itself,
+            // which arrives back here as a download navigation.
+            evaluateJavaScript(
+                "window.__GOOFY?.saveURL(\(String(reflecting: url.absoluteString)));",
+                in: nil, in: .defaultClient) { _ in }
+        default:
+            break
+        }
     }
 }
