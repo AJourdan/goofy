@@ -72,6 +72,11 @@ class ViewController: NSViewController {
         let configuration = WKWebViewConfiguration()
         configuration.preferences.setValue(true, forKey: "developerExtrasEnabled")
 
+        // Closing the window only hides it. Without this, WebKit throttles or
+        // suspends the hidden page's JavaScript, so new-message detection and
+        // badge updates silently stop after a while.
+        configuration.preferences.inactiveSchedulingPolicy = .none
+
         let userContentController = WKUserContentController()
 
         // Use .defaultClient world to isolate our code from the page's JS
@@ -167,9 +172,14 @@ class ViewController: NSViewController {
         window.toolbar = toolbar
         window.toolbarStyle = .unified
 
-        // Set background color for window and titlebar
-        window.backgroundColor = NSColor(
-            red: 245 / 255, green: 245 / 255, blue: 245 / 255, alpha: 1.0)
+        // Set background color for window and titlebar (light grey in light
+        // mode, system window background in dark mode)
+        window.backgroundColor = NSColor(name: nil) { appearance in
+            if appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua {
+                return .windowBackgroundColor
+            }
+            return NSColor(red: 245 / 255, green: 245 / 255, blue: 245 / 255, alpha: 1.0)
+        }
     }
 
     private func loadMessenger() {
@@ -186,6 +196,15 @@ class ViewController: NSViewController {
             self,
             selector: #selector(applicationDidResignActive),
             name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+
+        // Re-check unread state whenever the app comes to the foreground, so the
+        // badge never stays stale after messages were read
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(applicationDidBecomeActive),
+            name: NSApplication.didBecomeActiveNotification,
             object: nil
         )
 
@@ -256,6 +275,15 @@ class ViewController: NSViewController {
     @objc private func applicationDidResignActive(_ notification: Notification) {
         if reloadPending {
             performReload()
+        }
+    }
+
+    @objc private func applicationDidBecomeActive(_ notification: Notification) {
+        webView.evaluateJavaScript("window.__GOOFY?.refresh();", in: nil, in: .defaultClient) {
+            result in
+            if case .failure(let error) = result {
+                print("Failed to refresh unread state: \(error)")
+            }
         }
     }
 
@@ -466,9 +494,9 @@ extension ViewController: WKNavigationDelegate {
         }
 
         // Allow facebook.com/messages and Facebook internal domains in the main webview
-        let host = url.host ?? ""
-        if host.contains("facebook.com") && url.path.hasPrefix("/messages") ||
-           host.contains("fbsbx.com") || host.contains("fbcdn.net") {
+        let host = url.host
+        if isHost(host, in: "facebook.com") && url.path.hasPrefix("/messages") ||
+           isHost(host, in: "fbsbx.com") || isHost(host, in: "fbcdn.net") {
             decisionHandler(.allow)
             return
         }
@@ -490,12 +518,14 @@ extension ViewController: WKNavigationDelegate {
         guard let url = webView.url else { return }
         print("Page finished loading: \(url.absoluteString)")
 
-        guard url.host?.contains("facebook.com") == true,
+        guard isHost(url.host, in: "facebook.com"),
               safariLoginController == nil else { return }
 
         // Check if the user is authenticated; if not, open Safari login
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
-            let authenticated = cookies.contains { $0.domain.contains("facebook.com") && $0.name == "c_user" }
+            let authenticated = cookies.contains {
+                isHost($0.domain, in: "facebook.com") && $0.name == "c_user"
+            }
             DispatchQueue.main.async {
                 if authenticated {
                     self?.isAuthenticated = true
@@ -594,7 +624,8 @@ extension ViewController: WKUIDelegate {
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
         // Only allow for messenger.com and facebook.com
-        guard origin.host.contains("messenger.com") || origin.host.contains("facebook.com") else {
+        guard isHost(origin.host, in: "messenger.com") || isHost(origin.host, in: "facebook.com")
+        else {
             decisionHandler(.deny)
             return
         }
@@ -748,6 +779,18 @@ extension ViewController: UNUserNotificationCenterDelegate {
         }
         completionHandler()
     }
+}
+
+// MARK: - Domain Matching
+
+/// True if `host` is exactly `domain` or one of its subdomains. Unlike
+/// `host.contains(domain)`, this rejects look-alikes such as
+/// "notfacebook.com" or "facebook.com.evil.example". A leading dot (as used in
+/// cookie domains) is ignored.
+func isHost(_ host: String?, in domain: String) -> Bool {
+    guard var host = host?.lowercased() else { return false }
+    if host.hasPrefix(".") { host.removeFirst() }
+    return host == domain || host.hasSuffix("." + domain)
 }
 
 // MARK: - Custom WebView
