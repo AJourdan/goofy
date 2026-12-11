@@ -162,12 +162,19 @@ window.__GOOFY = {
 
   // --- Badge count ---
 
+  // Position of the selected tab above the chat list (0 = All, 1 = Unread,
+  // then Groups, Communities...), or -1 if there are no tabs. Uses the
+  // position, not the label, so it works in any language.
+  selectedTabIndex: function () {
+    const tabs = Array.from(document.querySelectorAll(this.SELECTORS.firstTab));
+    return tabs.findIndex((tab) => tab.getAttribute("aria-selected") === "true");
+  },
+
   updateBadgeCount: function () {
-    // The thread list only shows chats on the first tab; on other tabs it
-    // would count the wrong rows, so keep the last count until the user
-    // returns (the list is rebuilt then, which recounts via onSetup).
-    const firstTab = document.querySelector(this.SELECTORS.firstTab);
-    if (firstTab && firstTab.getAttribute("aria-selected") !== "true") return;
+    // All and Unread both list every unread chat, so either gives the right
+    // count. Other tabs (Groups, Communities) show only some chats, so keep
+    // the last count until you're back on one of these two.
+    if (this.selectedTabIndex() > 1) return;
 
     const count = this.getThreads().filter((t) => t.isUnread).length;
     if (count === this.lastBadgeCount) return;
@@ -201,7 +208,24 @@ window.__GOOFY = {
     );
   },
 
+  // A new message always moves its chat to the top of the list. Chats
+  // further down can still change on screen (Facebook rebuilds rows as you
+  // scroll, and emoji in a preview load separately), and those changes
+  // used to resend old notifications.
+  NOTIFY_TOP_POSITIONS: 3,
+
+  // Last notification sent per chat, so the same one is never repeated
+  lastNotified: new Map(),
+
+  normalizeSnippet: function (snippet) {
+    return (snippet || "").replace(/[\s\ufe0f]/g, "");
+  },
+
   checkForNewMessages: function () {
+    // Other tabs (Unread, Groups, ...) show a different list in a different
+    // order, which would look like chats moving to the top
+    if (this.selectedTabIndex() > 0) return;
+
     const threads = this.getThreads();
 
     let firstRun = false;
@@ -217,7 +241,12 @@ window.__GOOFY = {
 
       if (!thread.isUnread) {
         // Read since the last scan: clear its banner from Notification Center
-        if (prev && prev.isUnread) readThreadKeys.push(thread.threadKey);
+        // (including chats Goofy notified you about that you read from
+        // another tab or device while this list wasn't showing)
+        if ((prev && prev.isUnread) || this.lastNotified.has(thread.threadKey)) {
+          readThreadKeys.push(thread.threadKey);
+        }
+        this.lastNotified.delete(thread.threadKey);
         return;
       }
       if (thread.isMuted) return;
@@ -237,7 +266,12 @@ window.__GOOFY = {
       }
 
       if (shouldNotify) {
+        if (thread.position >= this.NOTIFY_TOP_POSITIONS) return;
         if (this.isOwnMessage(thread.snippet)) return;
+
+        const key = this.normalizeSnippet(thread.snippet);
+        if (this.lastNotified.get(thread.threadKey) === key) return;
+        this.lastNotified.set(thread.threadKey, key);
 
         this.postToNative({
           type: "notification",
@@ -272,6 +306,176 @@ window.__GOOFY = {
   keepAlive: function () {
     this.checkForNewMessages();
     this.updateBadgeCount();
+  },
+
+  // --- Bold and underline (⌘B / ⌘U) ---
+  //
+  // Messenger messages are plain text, so real formatting can't be sent.
+  // Instead, swap letters for look-alike Unicode characters that survive
+  // sending: bold uses the "Mathematical Sans-Serif Bold" letters, and
+  // underline adds a combining low line (U+0332) after each character.
+  //
+  // In most fonts that low line is drawn per letter and looks dashed under
+  // normal text, but joins into a solid line under the math letters. So
+  // underlined text that isn't bold uses the regular-weight "Mathematical
+  // Sans-Serif" letters, which look like ordinary sans-serif text.
+  //
+  // With text selected, the shortcut converts it (or converts it back).
+  // With nothing selected, it turns the style on for what you type next,
+  // until you press it again or send the message.
+
+  typingStyles: { bold: false, underline: false },
+
+  UNDERLINE_MARK: "\u0332",
+
+  // First code point of A, a and 0 in each look-alike alphabet
+  ALPHABETS: {
+    bold: { upper: 0x1d5d4, lower: 0x1d5ee, digit: 0x1d7ec },
+    sans: { upper: 0x1d5a0, lower: 0x1d5ba, digit: 0x1d7e2 },
+  },
+
+  mapChar: function (ch, alphabet) {
+    const c = ch.codePointAt(0);
+    const a = this.ALPHABETS[alphabet];
+    if (c >= 65 && c <= 90) return String.fromCodePoint(a.upper + c - 65);
+    if (c >= 97 && c <= 122) return String.fromCodePoint(a.lower + c - 97);
+    if (c >= 48 && c <= 57) return String.fromCodePoint(a.digit + c - 48);
+    return ch;
+  },
+
+  // Turns any look-alike letter back into the ordinary one
+  toPlainChar: function (ch) {
+    const c = ch.codePointAt(0);
+    for (const a of Object.values(this.ALPHABETS)) {
+      if (c >= a.upper && c < a.upper + 26) return String.fromCharCode(65 + c - a.upper);
+      if (c >= a.lower && c < a.lower + 26) return String.fromCharCode(97 + c - a.lower);
+      if (c >= a.digit && c < a.digit + 10) return String.fromCharCode(48 + c - a.digit);
+    }
+    return ch;
+  },
+
+  isBoldChar: function (ch) {
+    const c = ch.codePointAt(0);
+    const a = this.ALPHABETS.bold;
+    return (
+      (c >= a.upper && c < a.lower + 26) || (c >= a.digit && c < a.digit + 10)
+    );
+  },
+
+  // Styles plain text (no look-alike letters or underline marks)
+  applyStyles: function (text, styles) {
+    let out = "";
+    for (const ch of text) {
+      let styled = ch;
+      if (styles.bold) styled = this.mapChar(ch, "bold");
+      else if (styles.underline) styled = this.mapChar(ch, "sans");
+      // Spaces get no mark: under a space it's drawn out of place
+      if (styles.underline && !/\s/.test(ch)) styled += this.UNDERLINE_MARK;
+      out += styled;
+    }
+    return out;
+  },
+
+  toggleStyleOnText: function (text, style) {
+    const mark = this.UNDERLINE_MARK;
+    const chars = Array.from(text);
+    const current = {
+      bold: chars.some((ch) => this.isBoldChar(ch)),
+      underline:
+        text.includes(mark) &&
+        chars.every((ch, i) => ch === mark || /\s/.test(ch) || chars[i + 1] === mark),
+    };
+    const plain = chars
+      .filter((ch) => ch !== mark)
+      .map((ch) => this.toPlainChar(ch))
+      .join("");
+    return this.applyStyles(plain, { ...current, [style]: !current[style] });
+  },
+
+  composerFor: function (node) {
+    const el = node && (node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement);
+    return el ? el.closest('[contenteditable="true"]') : null;
+  },
+
+  insertText: function (text) {
+    // Goes through the editor's normal typing path, so Messenger keeps its
+    // own state in sync (undo, draft, send button)
+    document.execCommand("insertText", false, text);
+  },
+
+  handleFormatShortcut: function (style) {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return false;
+    if (!this.composerFor(selection.anchorNode)) return false;
+
+    const selected = selection.toString();
+    if (selected) {
+      const replacement = this.toggleStyleOnText(selected, style);
+      this.insertText(replacement);
+      this.reselectBeforeCaret(replacement);
+    } else {
+      this.typingStyles[style] = !this.typingStyles[style];
+    }
+    return true;
+  },
+
+  // Selects the text just typed before the caret, so the next shortcut can
+  // apply another style to it without selecting it again.
+  reselectBeforeCaret: function (text) {
+    // Count what the caret steps over: an underlined or bold letter is one
+    // step even though it's several code units
+    const steps =
+      typeof Intl !== "undefined" && Intl.Segmenter
+        ? Array.from(new Intl.Segmenter().segment(text)).length
+        : Array.from(text).filter((ch) => ch !== this.UNDERLINE_MARK).length;
+
+    // Let Messenger's editor finish updating the page first
+    setTimeout(() => {
+      const selection = window.getSelection();
+      if (!selection || selection.rangeCount === 0) return;
+      selection.collapseToEnd();
+      for (let i = 0; i < steps; i++) {
+        selection.modify("extend", "backward", "character");
+      }
+    }, 0);
+  },
+
+  trackFormatting: function () {
+    document.addEventListener(
+      "keydown",
+      (event) => {
+        const inComposer = this.composerFor(event.target);
+
+        if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+          const key = event.key.toLowerCase();
+          const style = key === "b" ? "bold" : key === "u" ? "underline" : null;
+          if (style && inComposer && this.handleFormatShortcut(style)) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+          }
+          return;
+        }
+
+        if (!inComposer || event.isComposing) return;
+        const styles = this.typingStyles;
+        if (!styles.bold && !styles.underline) return;
+
+        // Sending the message ends the styled run
+        if (event.key === "Enter" && !event.shiftKey) {
+          styles.bold = false;
+          styles.underline = false;
+          return;
+        }
+
+        // Replace each typed character with its styled version
+        if (event.key.length === 1 && !event.metaKey && !event.ctrlKey) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          this.insertText(this.applyStyles(event.key, styles));
+        }
+      },
+      true,
+    );
   },
 
   // --- Right-click downloads ---
@@ -448,6 +652,7 @@ window.__GOOFY = {
     });
 
     this.trackContextMenu();
+    this.trackFormatting();
 
     // Recount when the window comes back into view, and after the page is
     // restored from the back/forward cache.
