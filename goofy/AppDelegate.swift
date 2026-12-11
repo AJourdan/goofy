@@ -8,14 +8,13 @@
 import AppUpdater
 import Cocoa
 import Combine
-import UserNotifications
 internal import Version
 
 @main
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     static let appUpdater = AppUpdater(
-        owner: "danielbuechele", repo: "goofy", releasePrefix: "Goofy")
+        owner: "AJourdan", repo: "goofy", releasePrefix: "Goofy")
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -39,14 +38,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .store(in: &cancellables)
 
         Self.appUpdater.check()
-
-        // Request notification permissions early
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) {
-            granted, error in
-            if let error = error {
-                print("Notification authorization error: \(error)")
-            }
-        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -102,7 +93,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @IBAction func openGitHub(_ sender: Any?) {
-        if let url = URL(string: "https://github.com/danielbuechele/goofy") {
+        if let url = URL(string: "https://github.com/AJourdan/goofy") {
             NSWorkspace.shared.open(url)
         }
     }

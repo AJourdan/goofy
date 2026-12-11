@@ -4,9 +4,43 @@ window.__GOOFY = {
     "❤": "❤️",
   },
 
-  IGNORED_SNIPPET_PREFIXES: ["You sent an attachment.", "You: "],
+  // Snippets that mean the latest message is your own. Facebook localizes the
+  // "You: " prefix, so English alone misses non-English accounts (issue #519).
+  // Add your language here if your own messages still trigger notifications.
+  IGNORED_SNIPPET_PREFIXES: [
+    "You sent ", // "You sent an attachment.", "You sent a photo.", ...
+    "You: ", // English
+    "Ty: ", // Polish
+    "Du: ", // German
+    "Vous : ", // French
+    "Vous: ",
+    "Tú: ", // Spanish
+    "Tu: ", // Italian, Portuguese (Portugal)
+    "Você: ", // Portuguese (Brazil)
+    "Jij: ", // Dutch
+  ],
+
+  // Facebook ships auto-generated CSS class names that change when Facebook
+  // updates its site. Every such class Goofy depends on lives here, so when
+  // notifications or the badge break, this is the one place to update.
+  // Run window.__GOOFY.checkSelectors() in the Web Inspector to see which
+  // ones still match.
+  SELECTORS: {
+    threadList: '[role="navigation"] [role="grid"]',
+    threadLink: '[role="navigation"] [role="row"] a',
+    firstTab: '[role="tablist"] [role="tab"]',
+    threadName: "span.xlyipyv",
+    snippet: "div.xi81zsa span",
+    unreadDot: '[role="button"] .x1spa7qu',
+    mutedIcon: "svg.x14rh7hd",
+    screenReaderOnly: "x1i1rx1s",
+  },
+
+  // How long to wait for the thread list to settle before re-scanning it.
+  SCAN_DEBOUNCE_MS: 250,
 
   threadSnapshots: null,
+  lastBadgeCount: null,
 
   postToNative: function (message) {
     if (
@@ -27,7 +61,7 @@ window.__GOOFY = {
         result += node.textContent;
       } else if (node.nodeType === Node.ELEMENT_NODE) {
         // Skip screen-reader-only elements (e.g. "Ungelesene Nachricht:")
-        if (node.classList.contains("x1i1rx1s")) continue;
+        if (node.classList.contains(this.SELECTORS.screenReaderOnly)) continue;
         if (node.tagName === "IMG") {
           const alt = node.alt || "";
           result += this.ALT_TEXT_TO_EMOJI[alt] || alt;
@@ -47,6 +81,12 @@ window.__GOOFY = {
   },
 
   // --- Reusable observer that re-attaches when the element is removed ---
+  //
+  // Facebook's page changes constantly. Watching all of document.body just to
+  // notice when the thread list gets replaced made Goofy do work on every
+  // change anywhere in the page (issue #509). Instead, we check every few
+  // seconds whether the element is still attached, and only scan the thread
+  // list once its changes have settled.
 
   observe: function (selector, callback, options = {}) {
     const {
@@ -54,12 +94,14 @@ window.__GOOFY = {
       childList = true,
       characterData = false,
       retryInterval = 3000,
+      debounceMs = this.SCAN_DEBOUNCE_MS,
       onSetup = null,
       onRemove = null,
     } = options;
 
     let contentObserver = null;
-    let removalObserver = null;
+    let removalCheck = null;
+    let debounceTimer = null;
 
     const setup = () => {
       const element = document.querySelector(selector);
@@ -73,23 +115,22 @@ window.__GOOFY = {
       if (onSetup) onSetup(element);
 
       contentObserver?.disconnect();
-      contentObserver = new MutationObserver(() => callback(element));
+      contentObserver = new MutationObserver(() => {
+        clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => callback(element), debounceMs);
+      });
       contentObserver.observe(element, { subtree, childList, characterData });
 
-      removalObserver?.disconnect();
-      removalObserver = new MutationObserver(() => {
-        if (!document.contains(element)) {
-          this.log(`observe(${selector}): removed, re-attaching`);
-          contentObserver?.disconnect();
-          removalObserver?.disconnect();
-          if (onRemove) onRemove();
-          setup();
-        }
-      });
-      removalObserver.observe(document.body, {
-        childList: true,
-        subtree: true,
-      });
+      clearInterval(removalCheck);
+      removalCheck = setInterval(() => {
+        if (element.isConnected) return;
+        this.log(`observe(${selector}): removed, re-attaching`);
+        clearInterval(removalCheck);
+        clearTimeout(debounceTimer);
+        contentObserver?.disconnect();
+        if (onRemove) onRemove();
+        setup();
+      }, retryInterval);
     };
 
     setup();
@@ -98,33 +139,46 @@ window.__GOOFY = {
   // --- Badge count ---
 
   updateBadgeCount: function () {
-    const firstTab = document.querySelector('[role="tablist"] [role="tab"]');
-    if (firstTab?.getAttribute("aria-selected") !== "true") return;
+    // The thread list only shows chats on the first tab; on other tabs it
+    // would count the wrong rows, so keep the last count until the user
+    // returns (the list is rebuilt then, which recounts via onSetup).
+    const firstTab = document.querySelector(this.SELECTORS.firstTab);
+    if (firstTab && firstTab.getAttribute("aria-selected") !== "true") return;
 
-    const unreadDots = document.querySelectorAll(
-      '[role="navigation"] [role="row"] [role="button"] .x1spa7qu',
-    );
-    this.postToNative({ type: "badge", count: unreadDots.length });
-    this.log(`Badge count: ${unreadDots.length}`);
+    const count = this.getThreads().filter((t) => t.isUnread).length;
+    if (count === this.lastBadgeCount) return;
+    this.lastBadgeCount = count;
+    this.postToNative({ type: "badge", count });
+    this.log(`Badge count: ${count}`);
   },
 
   // --- New message detection ---
 
-  checkForNewMessages: function () {
-    const threads = Array.from(
-      document.querySelectorAll('[role="navigation"] [role="row"] a'),
-    )
+  getThreads: function () {
+    const S = this.SELECTORS;
+    return Array.from(document.querySelectorAll(S.threadLink))
       .map((a, index) => ({
         threadKey: a.getAttribute("href"),
-        threadName: a.querySelector("span.xlyipyv")?.textContent,
-        snippet: this.getTextWithImageAlts(
-          a.querySelector("div.xi81zsa span"),
-        ),
-        isUnread: !!a.querySelector('[role="button"] .x1spa7qu'),
-        isMuted: !!a.querySelector('svg.x14rh7hd'),
+        threadName: a.querySelector(S.threadName)?.textContent,
+        snippet: this.getTextWithImageAlts(a.querySelector(S.snippet)),
+        isUnread: !!a.querySelector(S.unreadDot),
+        isMuted: !!a.querySelector(S.mutedIcon),
         position: index,
       }))
       .filter((t) => Boolean(t.threadKey));
+  },
+
+  isOwnMessage: function (snippet) {
+    // Facebook sometimes uses non-breaking or narrow spaces (e.g. French
+    // "Vous : "), so normalize whitespace before comparing.
+    const normalized = snippet.replace(/[\u00a0\u202f]/g, " ");
+    return this.IGNORED_SNIPPET_PREFIXES.some((prefix) =>
+      normalized.startsWith(prefix),
+    );
+  },
+
+  checkForNewMessages: function () {
+    const threads = this.getThreads();
 
     let firstRun = false;
     if (threads.length > 0 && this.threadSnapshots == null) {
@@ -154,10 +208,7 @@ window.__GOOFY = {
       }
 
       if (shouldNotify) {
-        const hasIgnoredPrefix = this.IGNORED_SNIPPET_PREFIXES.some(
-          (prefix) => thread.snippet.startsWith(prefix),
-        );
-        if (hasIgnoredPrefix) return;
+        if (this.isOwnMessage(thread.snippet)) return;
 
         this.postToNative({
           type: "notification",
@@ -170,6 +221,26 @@ window.__GOOFY = {
   },
 
   // --- Actions called from Swift ---
+
+  // Called when the app comes to the foreground: recount unread threads so the
+  // badge can't stay stale after messages were read (issue #528).
+  refresh: function () {
+    this.lastBadgeCount = null;
+    this.updateBadgeCount();
+  },
+
+  // Debug helper: reports how many elements each selector matches. A count of
+  // 0 while chats are visible means Facebook changed that class name.
+  checkSelectors: function () {
+    const S = this.SELECTORS;
+    const result = {};
+    for (const [name, selector] of Object.entries(S)) {
+      const css = name === "screenReaderOnly" ? `.${selector}` : selector;
+      result[name] = document.querySelectorAll(css).length;
+    }
+    console.table(result);
+    return result;
+  },
 
   navigateToThread: function (threadKey) {
     const link = document.querySelector(`a[href="${threadKey}"]`);
@@ -204,11 +275,14 @@ window.__GOOFY = {
   init: function () {
     this.log("Initializing Goofy");
 
-    this.observe('[role="navigation"] [role="grid"]', () => {
+    this.observe(this.SELECTORS.threadList, () => {
       this.checkForNewMessages();
       this.updateBadgeCount();
     }, {
-      onSetup: () => this.updateBadgeCount(),
+      onSetup: () => {
+        this.lastBadgeCount = null;
+        this.updateBadgeCount();
+      },
       onRemove: () => { this.threadSnapshots = null; },
     });
   },
